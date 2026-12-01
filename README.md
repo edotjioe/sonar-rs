@@ -7,17 +7,17 @@ Everything the Java version does: channels, EQ, app routing, profiles, the Arcti
 station (ChatMix dial, volume knob, mute, battery), level meters, Bluetooth batteries, mic test, streamer
 mode, spatial audio, OBS remote, the Meta+S overlay (KDE hotkey), tray icon and auto-update.
 
-This is where Sonar is developed now. It's standalone: the UI (`static/`, built into the binary), the overlay
-and tray (`sonar-window.py`) and the launchers live here. They started as copies of sonar-linux's (at
+This is where Sonar is developed now. It's standalone: the UI (`static/`, built into the binary), the tray
+(`sonar-rs --tray`), the window and overlay (`sonar-window.py`) and the launchers live here. They started as copies of sonar-linux's (at
 `fc6c9ce`); the Java version stays as it is at v0.1.23.
 
 ## Requirements
 
 - Linux with PipeWire + `pipewire-pulse` (provides `pactl`, `parec`) and `pw-cli`/`pw-link`.
 - Rust ([rustup.rs](https://rustup.rs)) to build it.
-- Window, overlay and tray: PyGObject with GTK 3 and WebKitGTK 4.1 (`python-gobject` + `webkit2gtk-4.1` on
+- Window and overlay: PyGObject with GTK 3 and WebKitGTK 4.1 (`python-gobject` + `webkit2gtk-4.1` on
   Arch, `python3-gobject` + `webkit2gtk4.1` on Fedora); optional gtk-layer-shell (overlay above fullscreen
-  games) and Ayatana/libappindicator (tray icon).
+  games). The tray icon needs a StatusNotifierItem host (KDE has one; GNOME needs the AppIndicator extension).
 - Optional: `noise-suppression-for-voice` (mic noise suppression), libmysofa + PipeWire's SOFA plugin
   (spatial audio), UPower (Bluetooth batteries), KDE Plasma (changing the hotkey from Sonar), OBS with its
   WebSocket server enabled.
@@ -48,5 +48,6 @@ mixer and OBS pages polling:
 | Java, GraalVM native | 48.7 MB  | 122 MB   | 176 MB |
 | Rust (this)          | 1.2 MB   | 1.0 MB   | 5.0 MB |
 
-The EQ processes (15.9 MB private for 4 channels), the tray icon (24.4 MB) and the overlay while open
-(173.7 MB, gone 60 s after it closes) are the same with either backend; see sonar-linux's README.
+The EQ processes (15.9 MB private for 4 channels) and the overlay while open (173.7 MB, gone 60 s after it
+closes) are the same with either backend; see sonar-linux's README. The tray icon is `sonar-rs --tray`:
+0.4 MB, down from 24.4 MB for the Python/GTK one.
