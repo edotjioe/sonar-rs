@@ -1,0 +1,21 @@
+# Tests on every push to develop, every PR to main and every release tag: what install/update.sh runs
+# before it rebuilds an installed Sonar, plus a syntax check of the window script.
+name: CI
+on:
+  push:
+    branches: [develop]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: python3 -m py_compile sonar-window.py
+      - run: for f in install/*.sh; do sh -n "$f"; done
