@@ -32,7 +32,8 @@ systemctl --user enable sonar-rs.service
 systemctl --user restart sonar-rs.service
 command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true  # KDE: pick up the launchers / Meta+S
 # the tray icon: started at login from now on; start it now if it isn't running
-pgrep -f "$REPO/sonar-window.py --tray" >/dev/null || (setsid "$REPO/sonar-window.py" --tray >/dev/null 2>&1 &)
+pkill -f "sonar-window.py --tray" || true  # the old Python tray, before it moved into sonar-rs
+pgrep -f "$REPO/target/release/sonar-rs --tray" >/dev/null || (setsid "$REPO/target/release/sonar-rs" --tray >/dev/null 2>&1 &)
 
 echo "Sonar installed: http://localhost:8080"
 echo "Hardware ChatMix dial (Arctis Nova Pro Wireless) needs, once:"

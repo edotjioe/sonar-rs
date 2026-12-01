@@ -2,7 +2,7 @@
 # Sonar windows (WebKitGTK, no browser chrome). One running instance serves both:
 #   sonar-window.py           -> the normal mixer window
 #   sonar-window.py --toggle  -> show/hide the full-screen overlay (bound to a global hotkey)
-#   sonar-window.py --tray    -> the tray icon (autostarted at login): its own small process, without WebKit
+# The tray icon is `sonar-rs --tray` (src/tray.rs); its menu runs this script.
 # The mixer's OBS button (window.open) opens the OBS page in its own window.
 # The window process quits a minute after nothing is showing: idle WebKit holds ~150 MiB.
 import json
@@ -14,24 +14,13 @@ import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, Gio, GLib, Gtk
-TRAY = '--tray' in sys.argv[1:]
-if TRAY:
-    AppIndicator = None  # tray icon (StatusNotifierItem): Ayatana or the older libappindicator, whichever is installed
-    for name in ('AyatanaAppIndicator3', 'AppIndicator3'):
-        try:
-            gi.require_version(name, '0.1')
-            AppIndicator = __import__('gi.repository.' + name, fromlist=[name])
-            break
-        except (ValueError, ImportError):
-            pass
-else:
-    gi.require_version('WebKit2', '4.1')
-    from gi.repository import WebKit2
-    try:
-        gi.require_version('GtkLayerShell', '0.1')
-        from gi.repository import GtkLayerShell
-    except (ValueError, ImportError):
-        GtkLayerShell = None  # not installed (e.g. stock Bazzite): the overlay falls back to a plain fullscreen window
+gi.require_version('WebKit2', '4.1')
+from gi.repository import WebKit2
+try:
+    gi.require_version('GtkLayerShell', '0.1')
+    from gi.repository import GtkLayerShell
+except (ValueError, ImportError):
+    GtkLayerShell = None  # not installed (e.g. stock Bazzite): the overlay falls back to a plain fullscreen window
 
 URL = 'http://localhost:8080/'
 OVERLAY_URL = URL + '?overlay=1'
@@ -67,31 +56,6 @@ def web_view():
     view = WebKit2.WebView()
     view.connect('load-failed', retry)
     return view
-
-
-class Tray(Gtk.Application):
-    """Just the tray icon; its menu launches this script, so the windows run (and quit) in their own process."""
-
-    def __init__(self):
-        super().__init__(application_id='dev.sonar.tray')
-
-    def do_activate(self):
-        if not AppIndicator:
-            return  # no tray library: nothing to show, so don't linger
-        self.hold()
-        menu = Gtk.Menu()
-        for label, args in (('Open Sonar', []), ('Overlay', ['--toggle'])):
-            item = Gtk.MenuItem(label=label)
-            item.connect('activate', lambda _item, a=args: Gio.Subprocess.new([sys.executable, SCRIPT, *a], Gio.SubprocessFlags.NONE))
-            menu.append(item)
-        item = Gtk.MenuItem(label='Quit')
-        item.connect('activate', lambda _item: self.quit())
-        menu.append(item)
-        menu.show_all()
-        self.tray = AppIndicator.Indicator.new('dev.sonar', 'sonar', AppIndicator.IndicatorCategory.APPLICATION_STATUS)
-        self.tray.set_title('Sonar')
-        self.tray.set_menu(menu)
-        self.tray.set_status(AppIndicator.IndicatorStatus.ACTIVE)
 
 
 class Sonar(Gtk.Application):
@@ -262,5 +226,4 @@ GLib.set_prgname('dev.sonar')
 # native popups (dropdown lists) use the GTK theme, not page CSS; Breeze ignores prefer-dark, so force the dark variant
 Gtk.Settings.get_default().set_property('gtk-theme-name', 'Breeze-Dark')
 Gtk.Window.set_default_icon_name('sonar')
-# the tray takes no options: GApplication would reject --tray
-Tray().run(sys.argv[:1]) if TRAY else Sonar().run(sys.argv)
+Sonar().run(sys.argv)

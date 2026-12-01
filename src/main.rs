@@ -11,6 +11,7 @@ mod desktop;
 mod meter;
 mod obs;
 mod pw;
+mod tray;
 
 /// static/ (the mixer UI), embedded by build.rs.
 mod ui {
@@ -850,6 +851,9 @@ fn respond(req: Request, resp: Resp) {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--tray") {
+        return tray::run();
+    }
     let addr = std::env::var("SONAR_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     std::fs::create_dir_all("data").expect("can't create data/");
     let file = PathBuf::from("data/state.json");
