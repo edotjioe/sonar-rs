@@ -49,6 +49,7 @@ fn to_percent(peak: f32) -> i32 {
 }
 
 pub fn start(source: &str) -> Option<Meter> {
+    if cfg!(test) { return None; }
     let mut proc = Command::new("parec")
         .args(["--raw", "--format=s16le", "--channels=1", &format!("--rate={RATE}"), "--latency-msec=50", "--client-name=sonar-meter", "-d", source])
         .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
@@ -110,5 +111,13 @@ mod tests {
         assert_eq!(to_percent(1.0), 100);
         assert_eq!(to_percent(0.001), 0); // -60 dB
         assert_eq!(to_percent(0.0316), 50); // -30 dB
+    }
+
+    #[test]
+    fn peak_empty_and_percent_clamping() {
+        assert_eq!(peak(&[]), 0.0);
+        assert_eq!(peak(&[0x00]), 0.0); // odd trailing byte is ignored
+        assert_eq!(to_percent(-1.0), 0);
+        assert_eq!(to_percent(2.0), 100);
     }
 }

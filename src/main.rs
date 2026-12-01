@@ -631,7 +631,7 @@ impl Mixer {
         self.save();
         // our sinks are brand new: an already-running OBS lost its capture of the old ones
         let obs = self.obs.clone();
-        std::thread::spawn(move || obs.reattach_sonar_inputs());
+        if !cfg!(test) { std::thread::spawn(move || obs.reattach_sonar_inputs()); }
     }
 
     /// Channels gone on two checks in a row: PipeWire restarted, rebuild them all.
@@ -1004,6 +1004,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn names_gains_and_checks() {
@@ -1040,5 +1041,320 @@ mod tests {
         assert!(c.eq.is_empty());
         let mic = Channel { mic: true, device_name: Some(dev.into()), ..Default::default() };
         assert_eq!(output_key(&mic, None).as_deref(), Some(dev));
+    }
+
+    struct TestFile(PathBuf);
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("tmp"));
+        }
+    }
+
+    fn test_mixer() -> Mixer {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let file = std::env::temp_dir().join(format!("sonar-test-{}-{}.json", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let mut m = Mixer {
+            pw: PipeWire::new(),
+            state: State::default(),
+            file,
+            modules: HashMap::new(),
+            mic_last_used: HashMap::new(),
+            missing_before: false,
+            meters: Meters::new(),
+            headset_on: None,
+            stream_module: -1,
+            ducked: false,
+            obs: Arc::new(Obs::default()),
+        };
+        m.bootstrap();
+        m
+    }
+
+    fn sink_id(m: &Mixer, sink: &str) -> i64 {
+        m.state.channels.iter().find(|c| c.sink_name == sink).unwrap().id
+    }
+
+    #[test]
+    fn bootstrap_creates_default_channels_and_profiles() {
+        let m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let sinks: Vec<&str> = m.state.channels.iter().map(|c| c.sink_name.as_str()).collect();
+        for s in ["sonar_game", "sonar_chat", "sonar_media", "sonar_aux", "sonar_mic"] {
+            assert!(sinks.contains(&s), "missing channel {s}");
+        }
+        assert_eq!(m.state.channels.len(), 5);
+        assert!(m.state.channels.iter().find(|c| c.sink_name == "sonar_mic").unwrap().mic);
+        assert!(m.state.channels.iter().all(|c| c.mic == (c.sink_name == "sonar_mic")));
+        assert_eq!(m.state.profiles.len(), presets().len());
+        assert!(m.state.profiles.iter().all(|p| p.built_in));
+    }
+
+    #[test]
+    fn second_bootstrap_does_not_duplicate() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let (channels, profiles) = (m.state.channels.len(), m.state.profiles.len());
+        m.bootstrap();
+        assert_eq!(m.state.channels.len(), channels);
+        assert_eq!(m.state.profiles.len(), profiles);
+    }
+
+    #[test]
+    fn create_channel_ok_and_validation() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        assert!(m.handle(&Method::Post, "/api/channels", br#"{"name":"Firefox"}"#).is_ok());
+        let c = m.state.channels.iter().find(|c| c.name == "Firefox").unwrap();
+        assert_eq!(c.sink_name, "sonar_firefox");
+        assert_eq!(m.handle(&Method::Post, "/api/channels", br#"{"name":"Firefox"}"#).unwrap_err(),
+            (400, "A channel with that name already exists: Firefox".into()));
+        assert_eq!(m.handle(&Method::Post, "/api/channels", br#"{"name":"  !! "}"#).unwrap_err(),
+            (400, "Channel name needs at least one letter or digit".into()));
+        assert_eq!(m.handle(&Method::Post, "/api/channels", br#"{"name":"Stream"}"#).unwrap_err(),
+            (400, "A channel with that name already exists: Stream".into()));
+    }
+
+    #[test]
+    fn delete_channel_rules() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = sink_id(&m, "sonar_game");
+        assert_eq!(m.handle(&Method::Delete, &format!("/api/channels/{game}"), b"").unwrap_err(),
+            (400, "Built-in channels can't be deleted: Game".into()));
+        assert_eq!(m.handle(&Method::Delete, "/api/channels/9999", b"").unwrap_err(),
+            (400, "Unknown channel: 9999".into()));
+        assert_eq!(m.handle(&Method::Delete, "/api/channels/x", b"").unwrap_err(),
+            (400, "Bad id: x".into()));
+        m.handle(&Method::Post, "/api/channels", br#"{"name":"Firefox"}"#).unwrap();
+        let id = sink_id(&m, "sonar_firefox");
+        m.handle(&Method::Post, "/api/route", format!(r#"{{"binary":"firefox","channelId":{id}}}"#).as_bytes()).unwrap();
+        assert!(m.state.assignments.contains_key("firefox"));
+        assert!(m.handle(&Method::Delete, &format!("/api/channels/{id}"), b"").is_ok());
+        assert!(!m.state.channels.iter().any(|c| c.sink_name == "sonar_firefox"));
+        assert!(!m.state.assignments.contains_key("firefox"));
+    }
+
+    #[test]
+    fn rename_channel_ok_and_duplicate() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        m.handle(&Method::Post, "/api/channels", br#"{"name":"Firefox"}"#).unwrap();
+        let id = sink_id(&m, "sonar_firefox");
+        assert!(m.handle(&Method::Post, &format!("/api/channels/{id}/name"), br#"{"name":"Waterfox"}"#).is_ok());
+        assert!(m.state.channels.iter().any(|c| c.name == "Waterfox"));
+        assert_eq!(m.handle(&Method::Post, &format!("/api/channels/{id}/name"), br#"{"name":"Game"}"#).unwrap_err(),
+            (400, "A channel with that name already exists: Game".into()));
+    }
+
+    #[test]
+    fn volume_clamps_per_channel_type() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = sink_id(&m, "sonar_game");
+        let mic = sink_id(&m, "sonar_mic");
+        assert!(m.handle(&Method::Post, &format!("/api/channels/{game}/volume"), br#"{"volume":150}"#).is_ok());
+        assert_eq!(m.state.channels.iter().find(|c| c.sink_name == "sonar_game").unwrap().volume, 100);
+        assert!(m.handle(&Method::Post, &format!("/api/channels/{mic}/volume"), br#"{"volume":250}"#).is_ok());
+        assert_eq!(m.state.channels.iter().find(|c| c.sink_name == "sonar_mic").unwrap().volume, 200);
+        assert_eq!(m.handle(&Method::Post, &format!("/api/channels/{game}/volume"), br#"{}"#).unwrap_err(),
+            (400, "Missing field: volume".into()));
+    }
+
+    #[test]
+    fn mute_sets_muted() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = sink_id(&m, "sonar_game");
+        assert!(m.handle(&Method::Post, &format!("/api/channels/{game}/mute"), br#"{"muted":true}"#).is_ok());
+        assert!(m.state.channels.iter().find(|c| c.sink_name == "sonar_game").unwrap().muted);
+    }
+
+    #[test]
+    fn eq_band_validation_and_clamping() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = sink_id(&m, "sonar_game");
+        let eleven = (0..11).map(|_| r#"{"type":"peaking","freq":1000,"gain":0,"q":1}"#).collect::<Vec<_>>().join(",");
+        assert_eq!(m.handle(&Method::Post, &format!("/api/channels/{game}/eq"), format!(r#"{{"bands":[{eleven}]}}"#).as_bytes()).unwrap_err(),
+            (400, "EQ takes at most 10 bands".into()));
+        assert_eq!(m.handle(&Method::Post, &format!("/api/channels/{game}/eq"), br#"{"bands":[{"type":"allpass","freq":1,"gain":0,"q":1}]}"#).unwrap_err(),
+            (400, "Unknown EQ band type: allpass".into()));
+        assert!(m.handle(&Method::Post, &format!("/api/channels/{game}/eq"), br#"{"bands":[{"type":"peaking","freq":5,"gain":50,"q":100}]}"#).is_ok());
+        let b = &m.state.channels.iter().find(|c| c.sink_name == "sonar_game").unwrap().eq[0];
+        assert_eq!((b.freq, b.gain, b.q), (20.0, 12.0, 10.0));
+    }
+
+    #[test]
+    fn tone_needs_three_and_clamps() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = sink_id(&m, "sonar_game");
+        assert_eq!(m.handle(&Method::Post, &format!("/api/channels/{game}/tone"), br#"{"tone":[1,2]}"#).unwrap_err(),
+            (400, "Tone needs 3 gains: bass, voice, treble".into()));
+        assert!(m.handle(&Method::Post, &format!("/api/channels/{game}/tone"), br#"{"tone":[50,-50,3]}"#).is_ok());
+        assert_eq!(m.state.channels.iter().find(|c| c.sink_name == "sonar_game").unwrap().tone, [12.0, -12.0, 3.0]);
+    }
+
+    #[test]
+    fn preamp_clamps_to_range() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = sink_id(&m, "sonar_game");
+        assert!(m.handle(&Method::Post, &format!("/api/channels/{game}/preamp"), br#"{"preamp":100}"#).is_ok());
+        assert_eq!(m.state.channels.iter().find(|c| c.sink_name == "sonar_game").unwrap().preamp, 12.0);
+        assert!(m.handle(&Method::Post, &format!("/api/channels/{game}/preamp"), br#"{"preamp":-100}"#).is_ok());
+        assert_eq!(m.state.channels.iter().find(|c| c.sink_name == "sonar_game").unwrap().preamp, -24.0);
+    }
+
+    #[test]
+    fn stream_and_spatial_reject_mic() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let mic = sink_id(&m, "sonar_mic");
+        assert_eq!(m.handle(&Method::Post, &format!("/api/channels/{mic}/stream-volume"), br#"{"volume":50}"#).unwrap_err(),
+            (400, "Not for the mic channel".into()));
+        assert_eq!(m.handle(&Method::Post, &format!("/api/channels/{mic}/stream-mute"), br#"{"muted":true}"#).unwrap_err(),
+            (400, "Not for the mic channel".into()));
+        assert_eq!(m.handle(&Method::Post, &format!("/api/channels/{mic}/spatial"), br#"{"enabled":true}"#).unwrap_err(),
+            (400, "Not for the mic channel".into()));
+    }
+
+    #[test]
+    fn noise_disable_on_output_ok() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = sink_id(&m, "sonar_game");
+        assert!(m.handle(&Method::Post, &format!("/api/channels/{game}/noise"), br#"{"enabled":false}"#).is_ok());
+        assert!(!m.state.channels.iter().find(|c| c.sink_name == "sonar_game").unwrap().noise_suppression);
+    }
+
+    #[test]
+    fn unknown_action_and_path_404() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = sink_id(&m, "sonar_game");
+        assert_eq!(m.handle(&Method::Post, &format!("/api/channels/{game}/bogus"), b"").unwrap_err(), (404, "Not found".into()));
+        assert_eq!(m.handle(&Method::Get, "/api/bogus", b"").unwrap_err(), (404, "Not found".into()));
+    }
+
+    #[test]
+    fn channel_order_reorders_positions() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let reversed: Vec<i64> = m.state.channels.iter().map(|c| c.id).rev().collect();
+        let body = serde_json::to_string(&reversed).unwrap();
+        assert!(m.handle(&Method::Post, "/api/channels/order", body.as_bytes()).is_ok());
+        for (i, id) in reversed.iter().enumerate() {
+            assert_eq!(m.state.channels.iter().find(|c| c.id == *id).unwrap().position, i as i32);
+        }
+    }
+
+    #[test]
+    fn preferences_stored_and_clamped() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        assert!(m.handle(&Method::Put, "/api/preferences", br#"{"hotkeyOpens":"foo","autoRoute":false,"meters":false,"ducking":true,"duckAmount":150}"#).is_ok());
+        let p = &m.state.prefs;
+        assert_eq!(p.hotkey_opens, "overlay");
+        assert!(!p.auto_route && !p.meters && p.ducking);
+        assert_eq!(p.duck_amount, 100);
+        assert!(m.handle(&Method::Put, "/api/preferences", br#"{"hotkeyOpens":"window","duckAmount":-5}"#).is_ok());
+        assert_eq!(m.state.prefs.hotkey_opens, "window");
+        assert_eq!(m.state.prefs.duck_amount, 0);
+    }
+
+    #[test]
+    fn chatmix_and_master_clamp() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        assert!(m.handle(&Method::Post, "/api/chatmix", br#"{"mix":200}"#).is_ok());
+        assert_eq!(m.state.prefs.chat_mix, 100);
+        assert!(m.handle(&Method::Post, "/api/chatmix", br#"{"mix":-200}"#).is_ok());
+        assert_eq!(m.state.prefs.chat_mix, -100);
+        assert!(m.handle(&Method::Post, "/api/master", br#"{"volume":200}"#).is_ok());
+        assert_eq!(m.state.prefs.master_volume, 100);
+        assert!(m.handle(&Method::Post, "/api/master", br#"{"volume":-5}"#).is_ok());
+        assert_eq!(m.state.prefs.master_volume, 0);
+    }
+
+    #[test]
+    fn eq_profiles_save_overwrite_and_delete() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let profile = |name: &str, bands: &str, mic: bool| format!(r#"{{"name":"{name}","bands":[{bands}],"tone":[0,0,0],"preamp":0,"mic":{mic}}}"#);
+        let v = m.handle(&Method::Post, "/api/eq/profiles", profile("My EQ", r#"{"type":"peaking","freq":1000,"gain":3,"q":1}"#, false).as_bytes()).unwrap();
+        let id = v["id"].as_i64().unwrap();
+        assert_eq!(v["kind"], "output");
+        let n = m.state.profiles.len();
+        m.handle(&Method::Post, "/api/eq/profiles", profile("My EQ", r#"{"type":"lowshelf","freq":120,"gain":6,"q":0.71}"#, false).as_bytes()).unwrap();
+        assert_eq!(m.state.profiles.len(), n);
+        let p = m.state.profiles.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.bands.len(), 1);
+        assert_eq!(p.bands[0].kind, "lowshelf");
+        assert_eq!(m.handle(&Method::Post, "/api/eq/profiles", profile("Flat", "", false).as_bytes()).unwrap_err(),
+            (400, "Can't overwrite a built-in profile: Flat".into()));
+        assert_eq!(m.handle(&Method::Post, "/api/eq/profiles", profile("My EQ", "", true).as_bytes()).unwrap_err(),
+            (400, "An output EQ profile is already called My EQ".into()));
+        assert!(m.handle(&Method::Delete, &format!("/api/eq/profiles/{id}"), b"").is_ok());
+        assert!(!m.state.profiles.iter().any(|p| p.id == id));
+        let flat = m.state.profiles.iter().find(|p| p.name == "Flat").unwrap().id;
+        assert_eq!(m.handle(&Method::Delete, &format!("/api/eq/profiles/{flat}"), b"").unwrap_err(),
+            (400, "Can't delete a built-in profile: Flat".into()));
+        assert_eq!(m.handle(&Method::Delete, "/api/eq/profiles/9999", b"").unwrap_err(),
+            (400, "Unknown profile: 9999".into()));
+    }
+
+    #[test]
+    fn route_assignment_add_and_remove() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let media = sink_id(&m, "sonar_media");
+        let mic = sink_id(&m, "sonar_mic");
+        assert!(m.handle(&Method::Post, "/api/route", format!(r#"{{"binary":"firefox","channelId":{media}}}"#).as_bytes()).is_ok());
+        assert_eq!(m.state.assignments.get("firefox").unwrap().channel_id, media);
+        assert_eq!(m.handle(&Method::Post, "/api/route", format!(r#"{{"binary":"x","channelId":{mic}}}"#).as_bytes()).unwrap_err(),
+            (400, "Apps can't play into the mic channel: Mic".into()));
+        assert!(m.handle(&Method::Post, "/api/route", br#"{"binary":"firefox"}"#).is_ok());
+        assert!(!m.state.assignments.contains_key("firefox"));
+    }
+
+    #[test]
+    fn state_persists_and_reloads() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = sink_id(&m, "sonar_game");
+        m.handle(&Method::Post, &format!("/api/channels/{game}/volume"), br#"{"volume":42}"#).unwrap();
+        m.handle(&Method::Put, "/api/preferences", br#"{"autoRoute":false}"#).unwrap();
+        let text = std::fs::read_to_string(&m.file).unwrap();
+        let s: State = serde_json::from_str(&text).unwrap();
+        assert_eq!(s.channels.len(), 5);
+        assert_eq!(s.channels.iter().find(|c| c.sink_name == "sonar_game").unwrap().volume, 42);
+        assert!(!s.prefs.auto_route);
+        let names: Vec<&str> = s.channels.iter().map(|c| c.name.as_str()).collect();
+        for n in ["Game", "Chat", "Media", "Aux", "Mic"] {
+            assert!(names.contains(&n), "missing {n}");
+        }
+    }
+
+    #[test]
+    fn gain_respects_mute_duck_and_mic_preamp() {
+        let mut m = test_mixer();
+        let _f = TestFile(m.file.clone());
+        let game = m.state.channels.iter().position(|c| c.sink_name == "sonar_game").unwrap();
+        let chat = m.state.channels.iter().position(|c| c.sink_name == "sonar_chat").unwrap();
+        let mic = m.state.channels.iter().position(|c| c.sink_name == "sonar_mic").unwrap();
+        m.state.channels[game].muted = true;
+        assert_eq!(m.gain(&m.state.channels[game]), 0.0);
+        m.state.channels[game].muted = false;
+        let unducked_game = m.gain(&m.state.channels[game]);
+        let unducked_chat = m.gain(&m.state.channels[chat]);
+        m.state.prefs.ducking = true;
+        m.set_ducked(true);
+        assert!(m.gain(&m.state.channels[game]) < unducked_game);
+        assert_eq!(m.gain(&m.state.channels[chat]), unducked_chat);
+        m.state.channels[mic].volume = 50;
+        m.state.channels[mic].preamp = 6.0;
+        assert_eq!(m.gain(&m.state.channels[mic]), 10f64.powf(6.0 / 20.0));
     }
 }

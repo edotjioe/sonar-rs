@@ -125,6 +125,9 @@ impl PipeWire {
 
     /// Exit code (-1 when it can't run) and stdout+stderr. LC_ALL: we parse the output, pactl is translated on Bazzite.
     fn run(&self, cmd: &[&str]) -> (i32, String) {
+        if cfg!(test) {
+            return (0, String::new()); // tests must never touch the live audio setup (update.sh runs them here)
+        }
         match Command::new(cmd[0]).args(&cmd[1..]).env("LC_ALL", "C.UTF-8").output() {
             Ok(o) => {
                 let mut out = String::from_utf8_lossy(&o.stdout).into_owned();
@@ -197,6 +200,7 @@ impl PipeWire {
     #[allow(clippy::too_many_arguments)]
     pub fn start_eq(&self, name: &str, description: &str, device: &str, bands: &[EqBand], mic: bool, denoise: bool,
                     volume: f64, stream: Option<f64>, spatial: bool) {
+        if cfg!(test) { return; }
         self.stop_eq(name);
         let plugin = if denoise { rnnoise_plugin() } else { None }; // mic, or incoming voices on Chat
         let hrtf = if spatial && !mic { spatial_hrtf() } else { None };
@@ -246,6 +250,7 @@ impl PipeWire {
 
     /// Stop every EQ process, including orphans from a crashed run (found by their conf path).
     pub fn stop_all_eq(&self) {
+        if cfg!(test) { return; } // it kills the live EQ processes
         let names: Vec<String> = self.eq.lock().unwrap().keys().cloned().collect();
         names.iter().for_each(|n| self.stop_eq(n));
         let dir = self.eq_dir.to_string_lossy().into_owned();
@@ -587,5 +592,57 @@ mod tests {
         assert_eq!(c[0], "/home/u/.local/share/sonar/hrtf.sofa");
         assert!(c.contains(&"/opt/share/libmysofa/default.sofa".to_string()));
         assert_eq!(c.iter().filter(|p| p.starts_with("/usr/share/")).count(), 2); // deduplicated
+    }
+
+    #[test]
+    fn quote_escapes_backslash_and_quote() {
+        assert_eq!(quote("he said \"hi\""), "\"he said \\\"hi\\\"\"");
+        assert_eq!(quote("a\\b"), "\"a\\\\b\"");
+    }
+
+    #[test]
+    fn eq_conf_mic_is_mono_and_not_autoconnected() {
+        let c = eq_conf("sonar_mic", "Mic", "alsa_input.x", &[EqBand::new("highpass", 80.0, 0.0, 0.71)], true, None, 1.0, None, None);
+        assert!(c.contains("node.autoconnect = false"));
+        assert!(c.contains("audio.channels = 1"));
+        assert!(c.contains("audio.position = [ MONO ]"));
+        assert!(c.contains("node.name = \"sonar_mic_eq_in\" target.object = \"alsa_input.x\""));
+    }
+
+    #[test]
+    fn eq_conf_rnnoise_links_ns_to_first_band() {
+        let p = Path::new("/usr/lib/ladspa/librnnoise_ladspa.so");
+        let c = eq_conf("sonar_chat", "Chat", "dev", &[EqBand::new("peaking", 1000.0, 0.0, 1.0)], false, Some(p), 1.0, None, None);
+        assert!(c.contains("label = noise_suppressor_mono"));
+        assert!(c.contains("plugin = \"/usr/lib/ladspa/librnnoise_ladspa.so\""));
+        assert!(c.contains("{ output = \"ns:Output\" input = \"b0:In\" }"));
+    }
+
+    #[test]
+    fn eq_conf_empty_bands_use_zero_gain_placeholder() {
+        let c = eq_conf("sonar_game", "Game", "dev", &[], false, None, 1.0, None, None);
+        assert!(c.contains("label = bq_peaking control = { \"Freq\" = 1000.0 \"Q\" = 1.0 \"Gain\" = 0.0 }"));
+        assert!(c.contains("{ output = \"b0:Out\" input = \"vol:In\" }"));
+    }
+
+    #[test]
+    fn description_arg_swaps_quotes() {
+        assert_eq!(description_arg("He said \"hi\""), "device.description=\"He said 'hi'\"");
+    }
+
+    #[test]
+    fn field_matches_colon_prefixed_keys() {
+        assert_eq!(field("Name: x\nNamed: y\n", "Name"), Some("x"));
+        assert_eq!(field("  Volume: 50%\n", "Volume"), Some("50%"));
+        assert_eq!(field("Mute: yes\n", "Mute "), None);
+    }
+
+    #[test]
+    fn blocks_ignore_embedded_headers() {
+        let text = "Sink #1\n\tName: a\n  Sink #2 inside\nSink #2\n\tName: b\n";
+        let b = blocks(text, "Sink #");
+        assert_eq!(b.len(), 2);
+        assert_eq!(field(b[0], "Name"), Some("a"));
+        assert_eq!(field(b[1], "Name"), Some("b"));
     }
 }

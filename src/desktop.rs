@@ -235,4 +235,36 @@ mod tests {
         assert_eq!(m.get("discord").map(String::as_str), Some("Chat;"));
         assert!(!m.contains_key("flatpak"));
     }
+
+    #[test]
+    fn hotkey_more_roundtrips_and_rejections() {
+        assert_eq!(format(parse("Meta+1").unwrap()), "Meta+1");
+        assert_eq!(format(parse("Ctrl+Alt+S").unwrap()), "Ctrl+Alt+S");
+        assert_eq!(format(F1 + 23), "F24");
+        assert_eq!(parse("F0").unwrap_err(), "Unsupported key: F0 (use a letter, digit or F1–F24)");
+        assert!(parse("Ctrl+Delete").is_err());
+        assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn roles_map_to_channels() {
+        assert_eq!(by_role(Some("Game")), Some("Game"));
+        assert_eq!(by_role(Some("Phone")), Some("Chat"));
+        assert_eq!(by_role(Some("Music")), Some("Media"));
+        assert_eq!(by_role(Some("Other")), None);
+        assert_eq!(by_role(None), None);
+    }
+
+    #[test]
+    fn exec_binary_skips_env_and_path() {
+        assert_eq!(exec_binary("env VAR=1 \"/opt/app/bin/x\" --flag").as_deref(), Some("x"));
+        assert_eq!(exec_binary("flatpak run com.x.Y").as_deref(), Some("flatpak"));
+        assert_eq!(exec_binary("env").as_deref(), None);
+    }
+
+    #[test]
+    fn other_owner_ignores_no_quotes() {
+        assert_eq!(other_owner("no quotes here"), None);
+        assert_eq!(other_owner(""), None);
+    }
 }

@@ -212,4 +212,20 @@ mod tests {
         assert_eq!(parse_battery(info), Some(Battery { name: "QC35 II".into(), percent: 70 }));
         assert_eq!(parse_battery("  model: x\n"), None);
     }
+
+    #[test]
+    fn status_charging_and_battery_clamp() {
+        let mut r = [0u8; 64];
+        (r[6], r[7], r[9], r[15]) = (9, 0, 0, 0x02); // battery 9 clamps to 8 -> 100%, charging
+        assert_eq!(parse_status(&r), Headset { connected: true, charging: true, battery: Some(100), spare_battery: Some(0), mic_muted: false });
+        assert_eq!(mix_from_dial(0, 255), 100);
+        assert_eq!(mix_from_dial(255, 0), -100);
+    }
+
+    #[test]
+    fn battery_percent_decimals_and_default_model() {
+        let info = "  percentage:          70.5%\n";
+        assert_eq!(parse_battery(info), Some(Battery { name: "Headphones".into(), percent: 70 }));
+        assert_eq!(parse_battery("  model: X\n  percentage: not-a-number\n"), None);
+    }
 }
