@@ -54,6 +54,12 @@
     <div class="hint">Off: unassigned apps stay on the default output.</div>
   </fieldset>
   <fieldset>
+    <legend>Ducking</legend>
+    <label><input type="checkbox" name="ducking" /> Lower the other channels while someone talks in Chat</label>
+    <label class="duck">By <input type="range" name="duckAmount" min="0" max="100" /> <span id="duckVal"></span></label>
+    <div class="hint">Game, Media and the other outputs get this much quieter, and come back a moment after Chat goes quiet.</div>
+  </fieldset>
+  <fieldset>
     <legend>Streaming</legend>
     <label><input type="checkbox" name="streamerMode" /> Streamer mode</label>
     <div class="hint">Adds a "Sonar Stream" output with its own volume per channel (📡), without EQ, ChatMix or your mutes.
@@ -278,8 +284,8 @@ function renderChannels() {
         ${(c.mic ? sources : devices).map(d => `<option value="${esc(d.name)}" ${c.deviceName === d.name ? 'selected' : ''}>${esc(d.description)}</option>`).join('')}
       </select>
       <button class="eqbtn" onclick="openEq(${c.id})" title="${c.mic ? '' : 'EQ for ' + esc(eqOutputName(c)) + ': each output keeps its own'}">EQ: ${esc(profileName(c))}</button>
-      ${c.mic ? `<label class="nsbtn" title="Remove background noise (keyboard, fans) with rnnoise"><input type="checkbox" ${c.noiseSuppression ? 'checked' : ''} onchange="setNoise(${c.id}, this.checked)" /> Noise suppression</label>`
-        : `<label class="nsbtn" title="Virtual 7.1 surround for headphones. Restart a game after switching: games pick stereo or surround when they start"><input type="checkbox" ${c.spatial ? 'checked' : ''} onchange="setSpatial(${c.id}, this.checked)" /> Spatial audio</label>`}
+      ${c.mic || c.sinkName === 'sonar_chat' ? `<label class="nsbtn" title="${c.mic ? 'Remove background noise (keyboard, fans) from your mic' : 'Remove background noise from the voices you hear in Chat'} with rnnoise"><input type="checkbox" ${c.noiseSuppression ? 'checked' : ''} onchange="setNoise(${c.id}, this.checked)" /> Noise suppression</label>` : ''}
+      ${c.mic ? '' : `<label class="nsbtn" title="Virtual 7.1 surround for headphones. Restart a game after switching: games pick stereo or surround when they start"><input type="checkbox" ${c.spatial ? 'checked' : ''} onchange="setSpatial(${c.id}, this.checked)" /> Spatial audio</label>`}
       <div class="devlabel status">${c.active ? '<span class="live-dot">●</span> live' : '○ offline'} — ${esc(c.sinkName)}</div>
     </div>`).join('');
 }
@@ -291,6 +297,9 @@ async function loadPrefs() {
   d.querySelector('[name=autoRoute]').checked = prefs.autoRoute;
   d.querySelector('[name=meters]').checked = prefs.meters;
   d.querySelector('[name=streamerMode]').checked = prefs.streamerMode;
+  d.querySelector('[name=ducking]').checked = prefs.ducking;
+  d.querySelector('[name=duckAmount]').value = prefs.duckAmount;
+  $('duckVal').textContent = prefs.duckAmount + '%';
   document.documentElement.classList.toggle('no-meters', !prefs.meters);
   $('cmSlider').value = prefs.chatMix;
   renderChatMix();
@@ -341,6 +350,8 @@ async function savePrefs() {
     hotkeyOpens: d.querySelector('[name=hotkeyOpens]:checked').value,
     autoRoute: d.querySelector('[name=autoRoute]').checked,
     meters: d.querySelector('[name=meters]').checked,
+    ducking: d.querySelector('[name=ducking]').checked,
+    duckAmount: +d.querySelector('[name=duckAmount]').value,
   });
   await loadPrefs();
   loadApps();
@@ -823,6 +834,7 @@ document.querySelectorAll('dialog').forEach(d => {
   });
 });
 
+$('prefs').addEventListener('input', e => e.target.name === 'duckAmount' && ($('duckVal').textContent = e.target.value + '%'));
 $('prefs').addEventListener('change', e => (e.target.name === 'streamerMode' ? setStreamer(e.target.checked)
   : e.target.name === 'autoUpdate' ? setAutoUpdate(e.target.checked) : savePrefs()).catch(alert));
 if (document.documentElement.classList.contains('overlay')) {

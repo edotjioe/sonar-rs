@@ -6,6 +6,8 @@ its backend in Rust instead of Java. Same features and HTTP API in ~1 MB of memo
 Everything the Java version does: channels, EQ, app routing, profiles, the Arctis Nova Pro Wireless base
 station (ChatMix dial, volume knob, mute, battery), level meters, Bluetooth batteries, mic test, streamer
 mode, spatial audio, OBS remote, the Meta+S overlay (KDE hotkey), tray icon and auto-update.
+New since the port: ducking (the other channels get quieter while someone talks in Chat) and noise
+suppression on Chat.
 
 This is where Sonar is developed now. It's standalone: the UI (`static/`, built into the binary), the tray
 (`sonar-rs --tray`), the window and overlay (`sonar-window.py`) and the launchers live here. They started as copies of sonar-linux's (at

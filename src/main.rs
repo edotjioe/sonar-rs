@@ -37,6 +37,10 @@ const DEFAULT_CHANNELS: [&str; 4] = ["Game", "Chat", "Media", "Aux"];
 const MAX_BANDS: usize = 10;
 const MAX_GAIN: f64 = 12.0;
 const MIC_MAX_VOLUME: i32 = 200;
+const CHAT_SINK: &str = "sonar_chat";
+/// Ducking: Chat counts as talking above this peak (-45 dBFS), and keeps the others down this long after.
+const DUCK_THRESHOLD: f32 = 0.0056;
+const DUCK_HOLD: Duration = Duration::from_millis(800);
 const TYPES: [&str; 7] = ["peaking", "lowshelf", "highshelf", "lowpass", "highpass", "bandpass", "notch"];
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -87,11 +91,15 @@ struct Prefs {
     master_volume: i32,
     meters: bool,
     streamer_mode: bool,
+    /// Lower the other output channels while someone talks in Chat, by duck_amount (volume %, 0..100).
+    ducking: bool,
+    duck_amount: i32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { hotkey_opens: "overlay".into(), auto_route: true, chat_mix: 0, master_volume: 100, meters: true, streamer_mode: false }
+        Prefs { hotkey_opens: "overlay".into(), auto_route: true, chat_mix: 0, master_volume: 100, meters: true, streamer_mode: false,
+            ducking: false, duck_amount: 50 }
     }
 }
 
@@ -200,7 +208,7 @@ fn mixed(volume: i32, sink: &str, mix: i32) -> i32 {
     if sink == "sonar_game" && mix > 0 {
         return (volume as f32 * (100 - mix) as f32 / 100.0).round() as i32;
     }
-    if sink == "sonar_chat" && mix < 0 {
+    if sink == CHAT_SINK && mix < 0 {
         return (volume as f32 * (100 + mix) as f32 / 100.0).round() as i32;
     }
     volume
@@ -246,6 +254,39 @@ fn follow_output(c: &mut Channel, headset_on: Option<bool>) -> bool {
     true
 }
 
+/// The gain ducking applies to channel `sink`: everything but Chat drops by duck_amount (on the volume taper).
+fn duck_factor(p: &Prefs, ducked: bool, sink: &str) -> f64 {
+    if ducked && sink != CHAT_SINK { cube(100 - p.duck_amount.clamp(0, 100)) } else { 1.0 }
+}
+
+/// Ducking: a meter on the Chat sink (before its volume, so your own Chat volume doesn't matter) while ducking
+/// is on; talking there lowers the other output channels until DUCK_HOLD after it stops.
+/// ponytail: gain steps without a ramp, like Discord's attenuation; ramp in a few set-params if it clicks.
+fn run_ducking(mixer: Arc<Mutex<Mixer>>) {
+    let mut meter: Option<meter::Meter> = None;
+    let mut last_voice: Option<Instant> = None;
+    let mut next_start = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let mut mx = mixer.lock().unwrap();
+        let on = mx.state.prefs.ducking && mx.state.channels.iter().any(|c| c.sink_name == CHAT_SINK && !c.muted);
+        if !on {
+            if let Some(m) = meter.take() { m.stop(); }
+            mx.set_ducked(false);
+            continue;
+        }
+        // (re)start it: first time, or its parec died with a rebuilt Chat sink; at most once a second
+        if !meter.as_mut().is_some_and(|m| m.alive()) && Instant::now() >= next_start {
+            next_start = Instant::now() + Duration::from_secs(1);
+            meter = meter::start(&format!("{CHAT_SINK}.monitor"));
+        }
+        if meter.as_ref().is_some_and(|m| m.peak() > DUCK_THRESHOLD) {
+            last_voice = Some(Instant::now());
+        }
+        mx.set_ducked(last_voice.is_some_and(|t| t.elapsed() < DUCK_HOLD));
+    }
+}
+
 fn meter_source(c: &Channel) -> String {
     if c.mic { c.sink_name.clone() } else { format!("{}.monitor", c.sink_name) }
 }
@@ -263,6 +304,8 @@ struct Mixer {
     headset_on: Option<bool>,
     /// Streamer mode's sink module (runtime only).
     stream_module: i64,
+    /// Someone is talking in Chat and ducking is on: the other output channels are lowered.
+    ducked: bool,
     obs: Arc<Obs>,
 }
 
@@ -296,7 +339,21 @@ impl Mixer {
         // on the Arctis headset the base applies its volume knob itself
         let in_hardware = output_key(c, self.headset_on).is_some_and(|k| k.contains("Arctis_Nova_Pro") && !k.ends_with("#speakers"));
         let master = if in_hardware { 1.0 } else { cube(p.master_volume) };
-        preamp * master * cube(mixed(c.volume, &c.sink_name, p.chat_mix))
+        preamp * master * cube(mixed(c.volume, &c.sink_name, p.chat_mix)) * duck_factor(p, self.ducked, &c.sink_name)
+    }
+
+    fn set_ducked(&mut self, on: bool) {
+        if self.ducked != on {
+            self.ducked = on;
+            self.apply_duck_gains();
+        }
+    }
+
+    fn apply_duck_gains(&self) {
+        for i in 0..self.state.channels.len() {
+            let c = &self.state.channels[i];
+            if !c.mic && c.sink_name != CHAT_SINK { self.apply_gain(i); }
+        }
     }
 
     fn stream_gain(c: &Channel) -> f64 {
@@ -312,7 +369,7 @@ impl Mixer {
         self.state.prefs.chat_mix = mix.clamp(-100, 100);
         self.save();
         for i in 0..self.state.channels.len() {
-            if ["sonar_game", "sonar_chat"].contains(&self.state.channels[i].sink_name.as_str()) { self.apply_gain(i); }
+            if ["sonar_game", CHAT_SINK].contains(&self.state.channels[i].sink_name.as_str()) { self.apply_gain(i); }
         }
     }
 
@@ -654,6 +711,11 @@ impl Mixer {
                 if let Some(v) = b["hotkeyOpens"].as_str() { p.hotkey_opens = if v == "window" { "window" } else { "overlay" }.into(); }
                 if let Some(v) = b["autoRoute"].as_bool() { p.auto_route = v; }
                 if let Some(v) = b["meters"].as_bool() { p.meters = v; }
+                if let Some(v) = b["ducking"].as_bool() { p.ducking = v; } // run_ducking picks it up
+                if let Some(v) = b["duckAmount"].as_i64() {
+                    p.duck_amount = v.clamp(0, 100) as i32;
+                    if self.ducked { self.apply_duck_gains(); }
+                }
                 self.save();
                 Ok(json!(self.state.prefs))
             }
@@ -696,9 +758,6 @@ impl Mixer {
                     }
                     "noise" => {
                         let on = flag("enabled")?;
-                        if !self.state.channels[i].mic {
-                            return bad("Noise suppression is only for the mic channel");
-                        }
                         if on && pw::rnnoise_plugin().is_none() {
                             return Err((503, "Noise suppression needs the rnnoise plugin: install noise-suppression-for-voice".into()));
                         }
@@ -860,7 +919,7 @@ fn main() {
     let state = std::fs::read(&file).ok().map(|b| serde_json::from_slice(&b).expect("data/state.json is corrupt")).unwrap_or_default();
     let obs = Arc::new(Obs::default());
     let mixer = Arc::new(Mutex::new(Mixer { pw: PipeWire::new(), state, file, modules: HashMap::new(), mic_last_used: HashMap::new(),
-        missing_before: false, meters: Meters::new(), headset_on: None, stream_module: -1, obs: obs.clone() }));
+        missing_before: false, meters: Meters::new(), headset_on: None, stream_module: -1, ducked: false, obs: obs.clone() }));
     // listen first: another Sonar on the port means another one owns the sinks too
     let server = Server::http(&addr).expect("can't listen");
     mixer.lock().unwrap().bootstrap();
@@ -868,6 +927,9 @@ fn main() {
     let base = Arc::new(Base::default());
     let (b, m) = (base.clone(), mixer.clone());
     std::thread::spawn(move || b.run(m));
+
+    let m = mixer.clone();
+    std::thread::spawn(move || run_ducking(m));
 
     let (b, m) = (base.clone(), mixer.clone());
     ctrlc::set_handler(move || {
@@ -949,6 +1011,10 @@ mod tests {
         assert_eq!(mixed(80, "sonar_game", 50), 40);
         assert_eq!(mixed(80, "sonar_chat", 50), 80);
         assert_eq!(mixed(80, "sonar_chat", -25), 60);
+        let p = Prefs { duck_amount: 50, ..Default::default() };
+        assert_eq!(duck_factor(&p, true, "sonar_game"), 0.125);
+        assert_eq!(duck_factor(&p, true, CHAT_SINK), 1.0); // Chat itself stays
+        assert_eq!(duck_factor(&p, false, "sonar_game"), 1.0);
         assert!(check_name(Some("  !! ")).is_err());
         let b = check_bands(vec![EqBand::new("peaking", 5.0, 40.0, f64::NAN)]).unwrap();
         assert_eq!((b[0].freq, b[0].gain, b[0].q), (20.0, 12.0, 0.1));

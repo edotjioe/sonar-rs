@@ -198,7 +198,7 @@ impl PipeWire {
     pub fn start_eq(&self, name: &str, description: &str, device: &str, bands: &[EqBand], mic: bool, denoise: bool,
                     volume: f64, stream: Option<f64>, spatial: bool) {
         self.stop_eq(name);
-        let plugin = if mic && denoise { rnnoise_plugin() } else { None };
+        let plugin = if denoise { rnnoise_plugin() } else { None }; // mic, or incoming voices on Chat
         let hrtf = if spatial && !mic { spatial_hrtf() } else { None };
         let conf = self.eq_dir.join(format!("{name}.conf"));
         let text = eq_conf(name, description, device, bands, mic, plugin.as_deref(), volume, stream, hrtf.as_deref());
